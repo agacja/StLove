@@ -1,251 +1,172 @@
-//SPDX-License-Identifier: MIT
-pragma solidity ^0.8.19;
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Ownable} from "solady/src/auth/Ownable.sol";
+import {SafeTransferLib} from "solady/src/utils/SafeTransferLib.sol";
+import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
+import {IERC721Receiver} from "@openzeppelin/contracts/token/ERC721/IERC721Receiver.sol";
+import {IERC20, SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ERC165Checker} from "@openzeppelin/contracts/utils/introspection/ERC165Checker.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Coin} from "./Coin.sol";
+import {CommitReveal} from "./CommitReveal.sol";
+import {UltraVerifier} from "./plonk_vk.sol";
 
 error NotGoodPerson();
 
-import {Ownable} from "solady/src/auth/Ownable.sol";
-import "@openzeppelin/contracts/token/ERC721/utils/ERC721Holder.sol";
-import "ERC721A/IERC721A.sol";
-import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import "solady/src/utils/SafeTransferLib.sol";
-import "./IERC20TokenFactory.sol";
-import "./Coin.sol";
-import "./CommitReveal.sol";
-import "./plonk_vk.sol";
-
-contract StakingLove is Ownable, ERC721Holder, CommitReveal {
+contract StakingLove is Ownable, IERC721Receiver, CommitReveal, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
-    UltraVerifier public immutable verifier = new UltraVerifier();
+    error InvalidOwner();
+    error InvalidCollection();
+    error InvalidTransfer();
+    error AlreadyStaked();
+    error NotStaker();
+    error StakeLocked();
+    error AlreadyCollected();
+    error NoRewardDue();
+    error WrongRewardToken();
+    error InvalidPool();
+    error EmptyBatch();
+    error InvalidLockDuration();
 
+    event Staked(address indexed nft, uint256 indexed tokenId, address indexed account, uint256 unlockAt);
+    event Unstaked(address indexed nft, uint256 indexed tokenId, address indexed account);
+    event RewardPaid(
+        address indexed nft, uint256 indexed tokenId, address indexed account, address token, uint256 amount
+    );
+    event CollectionTokenUpdated(address indexed nft, address indexed token);
+
+    UltraVerifier public immutable verifier = new UltraVerifier();
+    uint256 public constant MINT_RATE = 10;
     uint256 private DaoValue;
-    uint256 private lifeSpan;
-    address public safeadd;
-    address receiver = 0xAb8483F64d9C6d1EcF9b849Ae677dD3315835cb2;
+    uint256 public lifeSpan = 120 seconds;
+
+    struct Terms {
+        address rewardToken;
+        uint96 unlockAt;
+        uint256 dailyRate;
+    }
 
     mapping(address => mapping(uint256 => address)) public userdata;
     mapping(address => mapping(uint256 => uint256)) public miloscStakingInfosTime;
     mapping(address => mapping(uint256 => bool)) public collected;
+    mapping(address => mapping(uint256 => Terms)) public terms;
     mapping(address => address) public collectiontokentype;
+    mapping(address => address) public issuedCoins;
 
-    function stake(uint256 tokenIds, address _nft) external {
-        assembly {
-            mstore(0x0, _nft)
-            mstore(0x20, userdata.slot)
-            mstore(0x20, keccak256(0x0, 0x40))
-            mstore(0x0, tokenIds)
-            let finalLocation := keccak256(0x0, 0x40)
+    constructor() {
+        _initializeOwner(msg.sender);
+    }
 
-            if sload(finalLocation) {
-                mstore(0x00, 0x639c3fa4) // 'collected()' selector
-                revert(0x1c, 0x04)
-            }
+    function _setOwner(address newOwner) internal override {
+        if (newOwner == address(0) || newOwner == address(this)) revert InvalidOwner();
+        super._setOwner(newOwner);
+    }
 
-            sstore(finalLocation, caller())
+    function stake(uint256 tokenIds, address _nft) external nonReentrant {
+        _stake(_nft, tokenIds);
+    }
 
-            let currentTime := timestamp()
-            mstore(0x0, _nft)
-            mstore(0x20, miloscStakingInfosTime.slot)
-            mstore(0x20, keccak256(0x0, 0x40))
-            mstore(0x00, tokenIds)
-
-            let location := keccak256(0x0, 0x40)
-
-            if sload(location) {
-                mstore(0x0, 0x01336cea) //"overflow' selector
-                revert(0x1c, 0x04)
-            }
-            sstore(keccak256(0x0, 0x40), currentTime)
-
-            mstore(0x00, hex"23b872dd")
-            mstore(0x04, caller())
-            mstore(0x24, address())
-            mstore(0x44, tokenIds)
-
-            if iszero(call(gas(), _nft, 0, 0x00, 0x64, 0, 0)) { revert(0, 0) }
+    function StakeBunch(uint256[] calldata tokenIds, address _nft) external nonReentrant {
+        if (tokenIds.length == 0) revert EmptyBatch();
+        for (uint256 i; i < tokenIds.length; ++i) {
+            _stake(_nft, tokenIds[i]);
         }
     }
 
-    function StakeBunch(uint256[] calldata tokenIds, address _nft) external {
-        assembly {
-            let length := calldataload(sub(tokenIds.offset, 0x20))
-            let dataStart := add(tokenIds.offset, 0x20)
-            for { let i := dataStart } lt(i, add(dataStart, mul(length, 0x20))) { i := add(i, 0x20) } {
-                let tokenId := calldataload(i)
+    function _stake(address nft, uint256 tokenId) private {
+        if (userdata[nft][tokenId] != address(0)) revert AlreadyStaked();
+        address token = collectiontokentype[nft];
+        uint256 unlockAt = block.timestamp + lifeSpan;
+        if (unlockAt > type(uint96).max) revert InvalidLockDuration();
+        uint256 dailyRate = token != address(0) && token == issuedCoins[nft] ? MINT_RATE : DaoValue;
+        userdata[nft][tokenId] = msg.sender;
+        miloscStakingInfosTime[nft][tokenId] = block.timestamp;
+        terms[nft][tokenId] = Terms(token, uint96(unlockAt), dailyRate);
+        _transferNFT(nft, msg.sender, address(this), tokenId);
+        emit Staked(nft, tokenId, msg.sender, unlockAt);
+    }
 
-                mstore(0x0, _nft)
-                mstore(0x20, userdata.slot)
-                mstore(0x20, keccak256(0x0, 0x40))
-                mstore(0x0, tokenId)
-                let finalLocation := keccak256(0x0, 0x40)
+    function unstake(uint256 tokenIds, address _nft) external nonReentrant {
+        _unstake(_nft, tokenIds);
+    }
 
-                if sload(finalLocation) {
-                    mstore(0x00, 0x639c3fa4) // 'collected()' selector
-                    revert(0x1c, 0x04)
-                }
-                // Mark the token as staked
-                sstore(finalLocation, caller())
-
-                let currentTime := timestamp()
-                mstore(0x0, _nft)
-                mstore(0x20, miloscStakingInfosTime.slot)
-                mstore(0x20, keccak256(0x0, 0x40))
-                mstore(0x00, tokenId)
-
-                let location := keccak256(0x0, 0x40)
-
-                if sload(location) {
-                    mstore(0x0, 0x01336cea) //"overflow' selector
-                    revert(0x1c, 0x04)
-                }
-                sstore(keccak256(0x0, 0x40), currentTime)
-
-                // Prepare ERC721 token transfer call
-                mstore(0x00, hex"23b872dd")
-                mstore(0x04, caller())
-                mstore(0x24, address())
-                mstore(0x44, tokenId)
-
-                // Execute the transfer
-                if iszero(call(gas(), _nft, 0, 0x00, 0x64, 0, 0)) { revert(0, 0) }
-            }
+    function UnstakeBunch(uint256[] calldata tokenIds, address _nft) external nonReentrant {
+        if (tokenIds.length == 0) revert EmptyBatch();
+        for (uint256 i; i < tokenIds.length; ++i) {
+            _unstake(_nft, tokenIds[i]);
         }
     }
 
-    function unstake(uint256 tokenIds, address _nft) external {
-        address reciever = msg.sender;
-
-        assembly {
-            mstore(0x0, _nft)
-            mstore(0x20, userdata.slot)
-            mstore(0x20, keccak256(0x0, 0x40))
-            mstore(0x0, tokenIds)
-            let finalLocation := keccak256(0x0, 0x40)
-
-            let storedAddress := sload(finalLocation)
-            if iszero(storedAddress) {
-                mstore(0x00, 0x01336cea) // 'Unauthorized()' selector
-                revert(0x1c, 0x04)
-            }
-            sstore(finalLocation, 0)
-
-            mstore(0x0, _nft)
-            mstore(0x20, miloscStakingInfosTime.slot)
-            mstore(0x20, keccak256(0x0, 0x40))
-            mstore(0x00, tokenIds)
-            let stakeTimestamp := sload(keccak256(0x0, 0x40))
-
-            let currentTime := timestamp()
-            let timeElapsed := sub(currentTime, stakeTimestamp)
-            // let lifeSpans := mload(lifeSpan.slot) maybe some of projects want to have different time of staking
-            if lt(timeElapsed, 120) {
-                mstore(0x00, 0x039f2e18) // 'NotStaked()' selector
-                revert(0x1c, 0x04)
-            }
-
-            sstore(keccak256(0x0, 0x40), 0x0)
-
-            mstore(0x00, hex"23b872dd")
-            mstore(0x04, address())
-            mstore(0x24, reciever)
-            mstore(0x44, tokenIds)
-
-            if iszero(call(gas(), _nft, 0, 0x00, 0x64, 0, 0)) { revert(0, 0) }
-        }
+    function _checkMatureStake(address nft, uint256 tokenId) private view {
+        if (userdata[nft][tokenId] != msg.sender) revert NotStaker();
+        if (block.timestamp < terms[nft][tokenId].unlockAt) revert StakeLocked();
     }
 
-    function UnstakeBunch(uint256[] calldata tokenIds, address _nft) external {
-        assembly {
-            let length := calldataload(sub(tokenIds.offset, 0x20))
-            let dataStart := add(tokenIds.offset, 0x20)
-            for { let i := dataStart } lt(i, add(dataStart, mul(length, 0x20))) { i := add(i, 0x20) } {
-                let tokenId := calldataload(i)
-
-                mstore(0x0, _nft)
-                mstore(0x20, userdata.slot)
-                mstore(0x20, keccak256(0x0, 0x40))
-                mstore(0x0, tokenId)
-                let finalLocation := keccak256(0x0, 0x40)
-
-                let storedAddress := sload(finalLocation)
-                if iszero(storedAddress) {
-                    mstore(0x00, 0x01336cea) // 'Unauthorized()' selector
-                    revert(0x1c, 0x04)
-                }
-                sstore(finalLocation, 0)
-
-                mstore(0x0, _nft)
-                mstore(0x20, miloscStakingInfosTime.slot)
-                mstore(0x20, keccak256(0x0, 0x40))
-                mstore(0x00, tokenId)
-                let stakeTimestamp := sload(keccak256(0x0, 0x40))
-
-                let currentTime := timestamp()
-                let timeElapsed := sub(currentTime, stakeTimestamp)
-                if lt(timeElapsed, 120) {
-                    mstore(0x00, 0x039f2e18) // 'NotStaked()' selector
-                    revert(0x1c, 0x04)
-                }
-
-                sstore(keccak256(0x0, 0x40), 0x0)
-
-                mstore(0x00, hex"23b872dd")
-                mstore(0x04, address())
-                mstore(0x24, caller())
-                mstore(0x44, tokenId)
-
-                if iszero(call(gas(), _nft, 0, 0x00, 0x64, 0, 0)) { revert(0, 0) }
-            }
-        }
+    function _unstake(address nft, uint256 tokenId) private {
+        _checkMatureStake(nft, tokenId);
+        delete userdata[nft][tokenId];
+        delete miloscStakingInfosTime[nft][tokenId];
+        delete collected[nft][tokenId];
+        delete terms[nft][tokenId];
+        _transferNFT(nft, address(this), msg.sender, tokenId);
+        emit Unstaked(nft, tokenId, msg.sender);
     }
-    // collecting rewards for existing token
 
-    function collectRewards(uint256 tokenIds, address _nft) external {
-        address tresury = 0xAb8483F64d9C6d1EcF9b849Ae677dD3315835cb2;
-        address token = collectiontokentype[_nft];
-
-        assembly {
-            // Load the location of the staked timestamp
-
-            mstore(0x20, miloscStakingInfosTime.slot)
-            mstore(0x00, tokenIds)
-            let stakeTimestampLocation := keccak256(0x20, 0x20)
-            let stakeTimestamp := sload(stakeTimestampLocation)
-
-            // Check if at least 120 seconds have passed since the stake
-            let currentTime := timestamp()
-            let timeElapsed := sub(currentTime, stakeTimestamp)
-            if lt(timeElapsed, 120) {
-                mstore(0x00, 0x039f2e18) // 'NotStaked()' selector
-                revert(0x1c, 0x04)
+    function _transferNFT(address nft, address from, address to, uint256 tokenId) private {
+        if (nft.code.length == 0 || IERC721(nft).ownerOf(tokenId) != from) revert InvalidTransfer();
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, shl(224, 0x23b872dd))
+            mstore(add(ptr, 4), and(from, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(ptr, 36), and(to, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(ptr, 68), tokenId)
+            if iszero(call(gas(), nft, 0, ptr, 100, 0, 0)) {
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
             }
-
-            // Cache 'collected' location for this address.
-            mstore(0x0, caller())
-            mstore(0x20, collected.slot)
-            mstore(0x0, tokenIds)
-            let location := keccak256(0x0, 0x40)
-
-            if sload(location) {
-                mstore(0x00, 0x639c3fa4) // 'collected()' selector
-                revert(0x1c, 0x04)
-            }
-            // Calculate reward based on 'DaoValue' and days staked
-            //let tre := sload(tresury.slot)
-            let daoValue := sload(DaoValue.slot)
-            let currentTimes := timestamp()
-            let daysStaked := div(sub(currentTimes, stakeTimestamp), 86400)
-            let reward := mul(daoValue, daysStaked)
-
-            mstore(0x00, hex"23b872dd")
-            mstore(0x04, tresury)
-            mstore(0x24, caller())
-            mstore(0x44, reward)
-
-            if iszero(call(gas(), token, 0, 0x00, 0x64, 0, 0)) { revert(0, 0) }
-            // Mark the rewards as collected for this address and token ID
-            sstore(location, 0x1)
         }
+        if (IERC721(nft).ownerOf(tokenId) != to) revert InvalidTransfer();
+    }
+
+    function onERC721Received(address, address, uint256, bytes calldata) external pure returns (bytes4) {
+        revert InvalidTransfer();
+    }
+
+    function recoverUntrackedNFT(address nft, uint256 tokenId, address recipient) external onlyOwner nonReentrant {
+        if (userdata[nft][tokenId] != address(0)) revert AlreadyStaked();
+        if (recipient == address(0) || recipient == address(this)) revert InvalidTransfer();
+        _transferNFT(nft, address(this), recipient, tokenId);
+    }
+
+    function collectRewards(uint256 tokenIds, address _nft) external nonReentrant {
+        _claim(_nft, tokenIds, false);
+    }
+
+    function mintRewards(uint256 tokenIds, address _nft) external nonReentrant {
+        _claim(_nft, tokenIds, true);
+    }
+
+    function _claim(address nft, uint256 tokenId, bool mint) private {
+        _checkMatureStake(nft, tokenId);
+        if (collected[nft][tokenId]) revert AlreadyCollected();
+        Terms memory stakeTerms = terms[nft][tokenId];
+        address token = stakeTerms.rewardToken;
+        if (token.code.length == 0 || mint != (issuedCoins[nft] == token)) revert WrongRewardToken();
+        uint256 amount = ((block.timestamp - miloscStakingInfosTime[nft][tokenId]) / 1 days) * stakeTerms.dailyRate;
+        if (amount == 0) revert NoRewardDue();
+        if (IERC721(nft).ownerOf(tokenId) != address(this)) revert InvalidTransfer();
+
+        collected[nft][tokenId] = true;
+        uint256 beforeBalance = IERC20(token).balanceOf(msg.sender);
+        if (mint) {
+            Coin(token).mint(msg.sender, amount);
+        } else {
+            IERC20(token).safeTransfer(msg.sender, amount);
+        }
+        if (IERC20(token).balanceOf(msg.sender) != beforeBalance + amount) revert InvalidTransfer();
+        emit RewardPaid(nft, tokenId, msg.sender, token, amount);
     }
 
     function createPool(
@@ -258,78 +179,35 @@ contract StakingLove is Ownable, ERC721Holder, CommitReveal {
         uint256 liquidityLockPeriodInSeconds,
         bytes32 salt,
         bytes calldata proof
-    ) external payable returns (Coin meme) {
-        try verifier.verify_noinputs(proof) returns (bool) {}
-        catch (bytes memory) {
+    ) external payable onlyOwner nonReentrant returns (Coin meme) {
+        if (_stakingLove != address(this) || collectiontokentype[_nft] != address(0) || issuedCoins[_nft] != address(0))
+        {
+            revert InvalidPool();
+        }
+        _checkCollection(_nft);
+        _validateCommitment(salt, name);
+        if (proof.length != 0x860) revert NotGoodPerson();
+        try verifier.verify_noinputs(proof) returns (bool valid) {
+            if (!valid) revert NotGoodPerson();
+        } catch {
             revert NotGoodPerson();
         }
 
-        require(collectiontokentype[_nft] == address(0), "NFT already used for a pool");
-
-        _validateCommitment(salt, name);
-
         meme = new Coin{salt: salt, value: msg.value}(
-            _stakingLove, name, sym, totalSupply * 1e18, address(this), teamBps, liquidityLockPeriodInSeconds
+            address(this), name, sym, totalSupply * 1e18, address(this), teamBps, liquidityLockPeriodInSeconds
         );
-
-        if (teamBps < 10000) {
-            ///@solidity memory-safe-assembly
-            assembly {
-                let success := call(gas(), meme, 0, 0, 0, 0, 0)
-                if iszero(success) {
-                    returndatacopy(0, 0, returndatasize())
-                    revert(0, returndatasize())
-                }
-            }
-        }
-
+        issuedCoins[_nft] = address(meme);
         collectiontokentype[_nft] = address(meme);
+        if (teamBps < 10000) meme.initializeLiquidity();
+        emit CollectionTokenUpdated(_nft, address(meme));
     }
 
-    function mintRewards(uint256 tokenIds, address _nft) external {
-        address token = collectiontokentype[_nft];
-
-        assembly {
-            // Load the location of the staked timestamp
-            mstore(0x0, _nft)
-            mstore(0x20, miloscStakingInfosTime.slot)
-            mstore(0x20, keccak256(0x0, 0x40))
-            mstore(0x00, tokenIds)
-
-            let timestampLoc := keccak256(0x0, 0x40)
-            let stakeTimestamp := sload(timestampLoc)
-
-            // Check if at least 120 seconds have passed since the stake
-            let currentTime := timestamp()
-            let timeElapsed := sub(currentTime, stakeTimestamp)
-            if lt(timeElapsed, 120) {
-                mstore(0x00, 0x039f2e18) // 'NotStaked()' selector
-                revert(0x1c, 0x04)
-            }
-
-            // Cache 'collected' location for this address.
-            mstore(0x0, caller())
-            mstore(0x20, collected.slot)
-            mstore(0x0, tokenIds)
-            let location := keccak256(0x0, 0x40)
-
-            if sload(location) {
-                mstore(0x00, 0x639c3fa4) // 'collected()' selector
-                revert(0x1c, 0x04)
-            }
-
-            let currentTimes := timestamp()
-            let daysStaked := div(sub(currentTimes, stakeTimestamp), 86400)
-            let reward := mul(10, daysStaked)
-
-            mstore(0x00, hex"40c10f19")
-            mstore(0x04, caller())
-            mstore(0x24, reward)
-
-            if iszero(call(gas(), token, 0, 0x00, 0x44, 0, 0)) { revert(0, 0) }
-            // Mark the rewards as collected for this address and token ID
-            sstore(location, 0x1)
-        }
+    function withdrawLP(address nft) external onlyOwner nonReentrant {
+        address token = issuedCoins[nft];
+        if (token == address(0)) revert InvalidPool();
+        Coin(token).withdrawLP();
+        IERC20 pair = IERC20(Coin(token).UNISWAP_PAIR());
+        pair.safeTransfer(owner(), pair.balanceOf(address(this)));
     }
 
     function setDaoValue(uint256 _DaoValue) external onlyOwner {
@@ -341,6 +219,7 @@ contract StakingLove is Ownable, ERC721Holder, CommitReveal {
     }
 
     function setlifespan(uint256 _lifeSpan) external onlyOwner {
+        if (_lifeSpan > type(uint96).max - block.timestamp) revert InvalidLockDuration();
         lifeSpan = _lifeSpan;
     }
 
@@ -348,13 +227,31 @@ contract StakingLove is Ownable, ERC721Holder, CommitReveal {
         return miloscStakingInfosTime[nftproject][tokenId];
     }
 
-    function updateCollectionToken(address _nft, address _token) external onlyOwner {
-        collectiontokentype[_nft] = _token;
+    function _checkCollection(address nft) private view {
+        if (!ERC165Checker.supportsInterface(nft, type(IERC721).interfaceId)) revert InvalidCollection();
     }
-    // Function to withdraw both Ethereum and ERC20 tokens from the contract.
 
-    function withdrawTokens(address _token) external payable onlyOwner {
-        uint256 _Balance = IERC20(_token).balanceOf(address(this));
-        SafeTransferLib.safeTransfer(_token, safeadd, _Balance);
+    function updateCollectionToken(address _nft, address _token) external onlyOwner {
+        _checkCollection(_nft);
+        if (
+            _token.code.length == 0 || issuedCoins[_nft] != address(0)
+                || ERC165Checker.supportsInterface(_token, type(IERC721).interfaceId)
+        ) revert WrongRewardToken();
+        collectiontokentype[_nft] = _token;
+        emit CollectionTokenUpdated(_nft, _token);
+    }
+
+    function safeadd() public view returns (address) {
+        return owner();
+    }
+
+    function withdrawTokens(address _token) external onlyOwner nonReentrant {
+        if (_token == address(0)) {
+            SafeTransferLib.safeTransferETH(safeadd(), address(this).balance);
+        } else {
+            if (ERC165Checker.supportsInterface(_token, type(IERC721).interfaceId)) revert InvalidTransfer();
+            IERC20 token = IERC20(_token);
+            token.safeTransfer(safeadd(), token.balanceOf(address(this)));
+        }
     }
 }

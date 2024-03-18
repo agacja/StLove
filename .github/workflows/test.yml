@@ -1,34 +1,22 @@
-name: test
-
-on: workflow_dispatch
-
-env:
-  FOUNDRY_PROFILE: ci
-
+name: CI
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
 jobs:
   check:
-    strategy:
-      fail-fast: true
-
-    name: Foundry project
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
         with:
-          submodules: recursive
-
-      - name: Install Foundry
-        uses: foundry-rs/foundry-toolchain@v1
+          version: v1.1.0
+      - run: forge fmt --check
+      - run: forge build --sizes
+      - run: forge test --fuzz-runs 1024
+      - uses: actions/setup-node@v4
         with:
-          version: nightly
-
-      - name: Run Forge build
-        run: |
-          forge --version
-          forge build --sizes
-        id: build
-
-      - name: Run Forge tests
-        run: |
-          forge test -vvv
-        id: test
+          node-version: 22
+          cache: npm
+          cache-dependency-path: fixtures-v2/package-lock.json
+      - run: npm ci --prefix fixtures-v2 --ignore-scripts
+      - run: STLOVE_LOCAL_V2=true forge test --match-test 'test(DeployFactory|Pool)'

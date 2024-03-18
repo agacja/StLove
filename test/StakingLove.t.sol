@@ -1,186 +1,393 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.19;
+pragma solidity ^0.8.20;
 
-import "../src/StakingLove.sol";
-//import "./mocks/MockERC20.sol";
-import "./mocks/MockERC721.sol";
-import "../src/Coin.sol";
-import {Test} from "forge-std/Test.sol";
+import {StakingLove, NotGoodPerson} from "../src/StakingLove.sol";
+import {CommitReveal} from "../src/CommitReveal.sol";
+import {Coin} from "../src/Coin.sol";
+import {MockERC721} from "./mocks/MockERC721.sol";
+import {MockERC20a} from "./mocks/MockERC20.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {UltraVerifier} from "../src/plonk_vk.sol";
+import {Ownable} from "solady/src/auth/Ownable.sol";
 import {BaseTest} from "./BaseTest.sol";
 
-import {CommitReveal} from "../src/CommitReveal.sol";
-
-contract StakingLoveTest is Test, BaseTest {
+contract StakingLoveTest is BaseTest {
     StakingLove stakinglove;
     MockERC721 nft;
-    //TokenFactory tokenFactory; // Use the aliased name
-    //Coin coin;
-
-    event Claimed(uint256 indexed chainId, address indexed contractAddress, uint256 nonce, uint256 amount);
+    address constant OTHER = address(0xBEEF);
+    bytes32 constant SALT = bytes32("validation");
 
     function setUp() public override {
-        
-
-
         super.setUp();
         nft = new MockERC721();
-        // tokenFactory = new TokenFactory(address(this));
-        stakinglove = new StakingLove();
-        vm.deal(msg.sender, 100 ether);
-
-        // Set DaoValue to 10
-
-        // Attempt to transfer ownership to this test contract
+        stakinglove = StakingLove(deployCode("StakingLove.sol:StakingLove"));
+        nft.setApprovalForAll(address(stakinglove), true);
+        vm.deal(address(this), 100 ether);
+        vm.deal(OTHER, 0);
     }
 
-    function testStake() public {
-        nft.approve(address(stakinglove), 1);
+    function _ids() private pure returns (uint256[] memory ids) {
+        ids = new uint256[](3);
+        ids[0] = 1;
+        ids[1] = 2;
+        ids[2] = 3;
+    }
+
+    function _checkCustody(uint256 id, address depositedBy, uint256 created) private {
+        assertEq(nft.ownerOf(id), depositedBy == address(0) ? address(this) : address(stakinglove));
+        assertEq(stakinglove.userdata(address(nft), id), depositedBy);
+        assertEq(stakinglove.userStakingmiloscStakingInfosTime(address(nft), id), created);
+        assertEq(stakinglove.miloscStakingInfosTime(address(nft), id), created);
+    }
+
+    function testSingleAndSnapshotLock() public {
+        uint256 start = block.timestamp;
+        stakinglove.stake(0, address(nft));
+        _checkCustody(0, address(this), start);
+        stakinglove.setlifespan(1 days);
         stakinglove.stake(1, address(nft));
-
-        assertEq(nft.ownerOf(1), address(stakinglove));
-        assertEq(stakinglove.userdata(address(nft), 1), address(this));
-
-        uint256 stakingTime = stakinglove.userStakingmiloscStakingInfosTime(address(nft), 1);
-        assertTrue(stakingTime > 0);
+        vm.warp(start + 119);
+        vm.expectRevert(StakingLove.StakeLocked.selector);
+        stakinglove.unstake(0, address(nft));
+        vm.warp(start + 120);
+        stakinglove.unstake(0, address(nft));
+        _checkCustody(0, address(0), 0);
+        vm.expectRevert(StakingLove.StakeLocked.selector);
+        stakinglove.unstake(1, address(nft));
+        vm.warp(start + 1 days);
+        stakinglove.unstake(1, address(nft));
+        _checkCustody(1, address(0), 0);
     }
 
-    function testUnstake() public {
-        uint256 tokenId = 2;
-
-        nft.approve(address(stakinglove), tokenId);
-        stakinglove.stake(tokenId, address(nft));
-        vm.warp(block.timestamp + 10 days);
-
-        stakinglove.unstake(tokenId, address(nft));
-        assertEq(nft.ownerOf(tokenId), address(this));
-
-        address staker = stakinglove.userdata(address(nft), tokenId);
-        assertEq(staker, address(0), "Userdata mapping not reset correctly");
-
-        uint256 stakeTime = stakinglove.miloscStakingInfosTime(address(nft), tokenId);
-        assertEq(stakeTime, 0, "miloscStakingInfosTime mapping not reset correctly");
+    function testBatchRoundTripFirstLastAndUnlistedZero() public {
+        uint256[] memory ids = _ids();
+        stakinglove.StakeBunch(ids, address(nft));
+        for (uint256 i; i < ids.length; ++i) {
+            _checkCustody(ids[i], address(this), block.timestamp);
+        }
+        _checkCustody(0, address(0), 0);
+        vm.warp(block.timestamp + 120);
+        stakinglove.UnstakeBunch(ids, address(nft));
+        for (uint256 i; i < ids.length; ++i) {
+            _checkCustody(ids[i], address(0), 0);
+        }
+        _checkCustody(0, address(0), 0);
     }
 
-    function testUnstakeBunch2() public {
-        uint256[] memory tokenIds = new uint256[](3);
+    function testBatchAtomicity() public {
+        uint256[] memory ids = _ids();
+        ids[2] = ids[0];
+        vm.expectRevert(StakingLove.AlreadyStaked.selector);
+        stakinglove.StakeBunch(ids, address(nft));
+        _checkCustody(1, address(0), 0);
+        _checkCustody(2, address(0), 0);
 
-        tokenIds[0] = 1;
-        tokenIds[1] = 2;
-        tokenIds[2] = 3;
-        // Populate tokenIds...
-        address _nft = address(nft); // Assuming nft is the ERC721 contract instance
-
-        // Approve the StakingLove contract to transfer tokens
-        nft.approve(address(stakinglove), 0);
-        nft.approve(address(stakinglove), 1);
-        nft.approve(address(stakinglove), 2);
-        nft.approve(address(stakinglove), 3);
-
-        stakinglove.StakeBunch(tokenIds, _nft);
-
-        vm.warp(block.timestamp + 10 days);
-        stakinglove.UnstakeBunch(tokenIds, _nft);
-
-        // Check ownership and userdata mapping
-        for (uint256 i = 0; i >= tokenIds.length; i++) {
-            assertEq(nft.ownerOf(tokenIds[i]), address(this));
-            address staker = stakinglove.userdata(address(nft), tokenIds[i]);
-            assertEq(staker, address(0), "Userdata mapping not reset correctly");
-            uint256 stakeTime = stakinglove.miloscStakingInfosTime(address(nft), tokenIds[i]);
-            assertEq(stakeTime, 0, "miloscStakingInfosTime mapping not reset correctly");
+        uint256 start = block.timestamp;
+        stakinglove.StakeBunch(_ids(), address(nft));
+        vm.warp(start + 120);
+        vm.expectRevert(StakingLove.NotStaker.selector);
+        stakinglove.UnstakeBunch(ids, address(nft));
+        for (uint256 id = 1; id <= 3; ++id) {
+            _checkCustody(id, address(this), start);
         }
     }
 
-    function testStakeBunch2() public {
-        uint256[] memory tokenIds = new uint256[](3);
-
-        tokenIds[0] = 1;
-        tokenIds[1] = 2;
-        tokenIds[2] = 3;
-        // Populate tokenIds...
-        address _nft = address(nft); // Assuming nft is the ERC721 contract instance
-
-        // Approve the StakingLove contract to transfer tokens
-        nft.approve(address(stakinglove), 0);
-        nft.approve(address(stakinglove), 1);
-        nft.approve(address(stakinglove), 2);
-        nft.approve(address(stakinglove), 3);
-
-        stakinglove.StakeBunch(tokenIds, _nft);
-
-        // Check ownership and userdata mapping
-        for (uint256 i = 0; i >= tokenIds.length; i++) {
-            assertEq(nft.ownerOf(tokenIds[i]), address(stakinglove));
-            assertEq(stakinglove.userdata(_nft, tokenIds[i]), address(this));
-            uint256 stakingTime = stakinglove.userStakingmiloscStakingInfosTime(address(nft), tokenIds[i]);
-            assertTrue(stakingTime > 0);
-        }
+    function testRejectEmptyBatchesAndInvalidDeposits() public {
+        uint256[] memory empty;
+        vm.expectRevert(StakingLove.EmptyBatch.selector);
+        stakinglove.StakeBunch(empty, address(nft));
+        vm.expectRevert(StakingLove.EmptyBatch.selector);
+        stakinglove.UnstakeBunch(empty, address(nft));
+        vm.expectRevert(StakingLove.InvalidTransfer.selector);
+        stakinglove.stake(0, OTHER);
+        vm.expectRevert(StakingLove.InvalidTransfer.selector);
+        nft.safeTransferFrom(address(this), address(stakinglove), 0);
+        _checkCustody(0, address(0), 0);
     }
 
-    function testDeployFactory() public {
-        bytes32 validationSalt = bytes32("validation");
-        string memory name = "test";
-        bytes32 commitmentHash = stakinglove.calculateCommitmentHash(name, validationSalt);
-        uint256 ts = block.timestamp;
-        vm.warp(block.timestamp - stakinglove.COMMITMENT_PERIOD());
-        stakinglove.commit(commitmentHash);
-        vm.warp(ts);
-        Coin meme = Coin(
-            stakinglove.createPool{value: 1 ether}({
-                _stakingLove: address(stakinglove),
-                _nft: address(nft),
-                name: name,
-                sym: "TEST",
-                totalSupply: 69,
-                teamBps: 1000,
-                liquidityLockPeriodInSeconds: 420,
-                salt: validationSalt,
-                proof: _getProof()
-            })
+    function testUntrackedRecoveryExcludesStakes() public {
+        nft.transferFrom(address(this), address(stakinglove), 0);
+        stakinglove.recoverUntrackedNFT(address(nft), 0, address(this));
+        _checkCustody(0, address(0), 0);
+        stakinglove.stake(1, address(nft));
+        vm.expectRevert(StakingLove.AlreadyStaked.selector);
+        stakinglove.recoverUntrackedNFT(address(nft), 1, OTHER);
+    }
+
+    function testOnlyStakerCanExitOrClaim() public {
+        uint256 start = block.timestamp;
+        stakinglove.StakeBunch(_ids(), address(nft));
+        vm.warp(start + 2 days);
+        vm.startPrank(OTHER);
+        vm.expectRevert(StakingLove.NotStaker.selector);
+        stakinglove.unstake(1, address(nft));
+        vm.expectRevert(StakingLove.NotStaker.selector);
+        stakinglove.UnstakeBunch(_ids(), address(nft));
+        vm.expectRevert(StakingLove.NotStaker.selector);
+        stakinglove.collectRewards(1, address(nft));
+        vm.expectRevert(StakingLove.NotStaker.selector);
+        stakinglove.mintRewards(1, address(nft));
+        vm.stopPrank();
+        for (uint256 id = 1; id <= 3; ++id) {
+            _checkCustody(id, address(this), start);
+        }
+        vm.expectRevert(StakingLove.NotStaker.selector);
+        stakinglove.collectRewards(5, address(nft));
+    }
+
+    function testAdministrationCannotBeLostOrWithdrawNFTsAsCurrency() public {
+        vm.expectRevert(StakingLove.InvalidOwner.selector);
+        stakinglove.renounceOwnership();
+        vm.expectRevert(StakingLove.InvalidOwner.selector);
+        stakinglove.transferOwnership(address(stakinglove));
+        stakinglove.stake(2, address(nft));
+        vm.expectRevert(StakingLove.InvalidTransfer.selector);
+        stakinglove.withdrawTokens(address(nft));
+        _checkCustody(2, address(this), block.timestamp);
+    }
+
+    function testAdminAndWithdrawals() public {
+        MockERC20a token = new MockERC20a();
+        assertEq(stakinglove.owner(), address(this));
+        token.transfer(address(stakinglove), 20);
+        vm.deal(address(stakinglove), 3 ether);
+        vm.startPrank(OTHER);
+        vm.expectRevert(Ownable.Unauthorized.selector);
+        stakinglove.setlifespan(0);
+        vm.expectRevert(Ownable.Unauthorized.selector);
+        stakinglove.updateCollectionToken(address(nft), address(token));
+        vm.expectRevert(Ownable.Unauthorized.selector);
+        stakinglove.withdrawTokens(address(token));
+        vm.stopPrank();
+        stakinglove.transferOwnership(OTHER);
+        assertEq(stakinglove.safeadd(), OTHER);
+        vm.startPrank(OTHER);
+        stakinglove.withdrawTokens(address(token));
+        stakinglove.withdrawTokens(address(0));
+        vm.stopPrank();
+        assertEq(OTHER.balance, 3 ether);
+        assertEq(token.balanceOf(OTHER), 20);
+    }
+
+    function testFuzzPrefundedRewardAndRestake(uint16 rate, uint8 count) public {
+        uint256 daily = bound(rate, 1, 60_000);
+        uint256 daysHeld = bound(count, 1, 200);
+        MockERC20a token = new MockERC20a();
+        stakinglove.setDaoValue(daily);
+        stakinglove.updateCollectionToken(address(nft), address(token));
+        stakinglove.stake(1, address(nft));
+        stakinglove.setDaoValue(2);
+        vm.warp(block.timestamp + daysHeld * 1 days + 1 hours);
+        vm.expectRevert();
+        stakinglove.collectRewards(1, address(nft));
+        assertFalse(stakinglove.collected(address(nft), 1));
+        uint256 due = daily * daysHeld;
+        token.transfer(address(stakinglove), due + 2);
+        uint256 beforeBalance = token.balanceOf(address(this));
+        vm.expectRevert(StakingLove.WrongRewardToken.selector);
+        stakinglove.mintRewards(1, address(nft));
+        stakinglove.collectRewards(1, address(nft));
+        assertEq(token.balanceOf(address(this)), beforeBalance + due);
+        vm.expectRevert(StakingLove.AlreadyCollected.selector);
+        stakinglove.collectRewards(1, address(nft));
+        stakinglove.unstake(1, address(nft));
+        assertFalse(stakinglove.collected(address(nft), 1));
+        stakinglove.stake(1, address(nft));
+        vm.warp(block.timestamp + 1 days);
+        stakinglove.collectRewards(1, address(nft));
+        assertEq(token.balanceOf(address(this)), beforeBalance + due + 2);
+    }
+
+    function testIndependentCollectionsAndRewardSnapshot() public {
+        MockERC721 second = new MockERC721();
+        second.setApprovalForAll(address(stakinglove), true);
+        MockERC20a token = new MockERC20a();
+        MockERC20a replacement = new MockERC20a();
+        stakinglove.setDaoValue(5);
+        stakinglove.updateCollectionToken(address(nft), address(token));
+        stakinglove.updateCollectionToken(address(second), address(replacement));
+        stakinglove.stake(1, address(nft));
+        stakinglove.stake(1, address(second));
+        stakinglove.updateCollectionToken(address(nft), address(replacement));
+        token.transfer(address(stakinglove), 5);
+        replacement.transfer(address(stakinglove), 5);
+        vm.warp(block.timestamp + 1 days);
+        stakinglove.collectRewards(1, address(nft));
+        assertFalse(stakinglove.collected(address(second), 1));
+        stakinglove.collectRewards(1, address(second));
+        assertEq(token.balanceOf(address(stakinglove)), 0);
+        assertEq(replacement.balanceOf(address(stakinglove)), 0);
+    }
+
+    function _commit() private returns (bytes32 key) {
+        key = stakinglove.calculateCommitmentHash("test", SALT);
+        assertEq(key, keccak256(abi.encode(SALT, bytes32("test"))));
+        stakinglove.commit(key);
+        vm.warp(block.timestamp + stakinglove.COMMITMENT_PERIOD());
+    }
+
+    function _create(bytes memory proof) private returns (Coin) {
+        return stakinglove.createPool{value: 1 ether}(
+            address(nft), address(stakinglove), "test", "TEST", 69, 1000, 420, SALT, proof
         );
-        assertEq(meme.name(), name);
-        assertEq(meme.symbol(), "TEST");
-        assertEq(meme.totalSupply(), 69 * 1e18);
-        assertEq(meme.LIQUIDITY_LOCKED_UNTIL(), block.timestamp + 420);
-        assertEq(IERC20(meme.UNISWAP_PAIR()).balanceOf(address(meme)), 7880355321938217288);
-        address expectedCoinAddress = stakinglove.collectiontokentype(address(nft));
-        assertEq(address(meme), expectedCoinAddress, "Mapping not updated correctly");
+    }
 
-        nft.approve(address(stakinglove), 4);
+    function testDeployFactoryAndWithdrawLockedLiquidity() public {
+        bytes32 key = _commit();
+        Coin token = _create(_getProof());
+        assertEq(token.name(), "test");
+        assertEq(token.symbol(), "TEST");
+        assertEq(token.totalSupply(), 69 ether);
+        assertEq(token.balanceOf(address(stakinglove)), 6.9 ether);
+        assertEq(token.UNISWAP_PAIR(), getWethPairAddress(address(token)));
+        assertEq(token.allowance(address(token), UNISWAP_ROUTER), 0);
+        assertEq(token.balanceOf(token.UNISWAP_PAIR()), 62.1 ether);
+        assertEq(token.LIQUIDITY_LOCKED_UNTIL(), block.timestamp + 420);
+        IERC20 pair = IERC20(token.UNISWAP_PAIR());
+        assertEq(pair.balanceOf(address(token)), 7880355321938217288);
+        assertEq(stakinglove.collectiontokentype(address(nft)), address(token));
+        assertEq(stakinglove.getCommitment(address(this), key), 0);
+        vm.expectRevert(Ownable.AlreadyInitialized.selector);
+        vm.prank(address(stakinglove));
+        token.initializeLiquidity();
+        vm.expectRevert(Coin.LiquidityLocked.selector);
+        stakinglove.withdrawLP(address(nft));
+        vm.warp(block.timestamp + 420);
+        stakinglove.withdrawLP(address(nft));
+        assertEq(pair.balanceOf(address(token)), 0);
+        assertEq(pair.balanceOf(address(this)), 7880355321938217288);
+        vm.expectRevert(StakingLove.InvalidPool.selector);
+        _create(_getProof());
+    }
+
+    function testPoolMintOnlyAfterWholeDaysAndOncePerStake() public {
+        _commit();
+        Coin token = _create(_getProof());
         stakinglove.stake(4, address(nft));
-        address staker = stakinglove.userdata(address(nft), 4);
-
-        vm.warp(block.timestamp + 10 days);
-        // Calculate expected rewards based on your logic; this is a placeholder
-        uint256 expectedRewards = 10 * 10; // 10 DAO value * 10 days staked
-
-        // were 10 days in future
-        // we've staked the nft
-        // the user that staked the nft needs to get their reward
-
+        uint256 start = block.timestamp;
+        vm.warp(start + 1 days - 1);
+        vm.expectRevert(StakingLove.NoRewardDue.selector);
         stakinglove.mintRewards(4, address(nft));
+        assertFalse(stakinglove.collected(address(nft), 4));
+        vm.warp(start + 10 days);
+        vm.expectRevert(StakingLove.WrongRewardToken.selector);
+        stakinglove.collectRewards(4, address(nft));
+        stakinglove.mintRewards(4, address(nft));
+        assertEq(token.balanceOf(address(this)), 100);
+        vm.expectRevert(StakingLove.AlreadyCollected.selector);
+        stakinglove.mintRewards(4, address(nft));
+    }
 
-        // Verify that the rewards were minted correctly
-        // This might involve checking the balance of a rewards token in Coin contract
-        // Adjust the assertion based on how rewards are tracked or minted
-        assertEq(meme.balanceOf(staker), expectedRewards, "Rewards were not minted correctly");
+    function testPoolAuthenticationAndProof() public {
+        vm.expectRevert(CommitReveal.InvalidCommitment.selector);
+        _create(_getProof());
+        bytes32 key = _commit();
+        vm.deal(OTHER, 1 ether);
+        vm.prank(OTHER);
+        vm.expectRevert(Ownable.Unauthorized.selector);
+        _create(_getProof());
+        vm.expectRevert(StakingLove.InvalidPool.selector);
+        stakinglove.createPool(address(nft), OTHER, "test", "TEST", 69, 10_000, 0, SALT, _getProof());
+        vm.expectRevert(NotGoodPerson.selector);
+        _create("");
+        vm.expectRevert(NotGoodPerson.selector);
+        _create(new bytes(2144));
+        assertTrue(stakinglove.getCommitment(address(this), key) != 0);
+        Coin token =
+            stakinglove.createPool(address(nft), address(stakinglove), "test", "TEST", 69, 10_000, 0, SALT, _getProof());
+        assertEq(token.balanceOf(address(stakinglove)), 69 ether);
+        assertEq(token.balanceOf(address(token)), 0);
+    }
 
-        // Additional checks can be added as needed, e.g., events emitted, state changes, etc.
+    function testCommitmentWindowAndNameValidation() public {
+        vm.expectRevert(CommitReveal.InvalidCommitment.selector);
+        stakinglove.calculateCommitmentHash("test\x00", SALT);
+        vm.expectRevert(CommitReveal.InvalidCommitment.selector);
+        stakinglove.calculateCommitmentHash(new string(32), SALT);
+        bytes32 key = stakinglove.calculateCommitmentHash("test", SALT);
+        stakinglove.commit(key);
+        vm.expectRevert(CommitReveal.InvalidCommitment.selector);
+        _create(_getProof());
+        vm.warp(block.timestamp + 1 days + 1);
+        vm.expectRevert(CommitReveal.InvalidCommitment.selector);
+        _create(_getProof());
+    }
 
-        // try and fail to deploy the same meme again
-        //  try stakinglove.createPool{value: 1 ether}({
-        //     _stakingLove: address(stakinglove),
-        //    _nft: address(nft),
-        ///    name: name,
-        //   sym: "TEST",
-        //  totalSupply: 69,
-        //  teamBps: 1000,
-        //  liquidityLockPeriodInSeconds: 420,
-        //   salt: validationSalt
-        //  }) {
-        //     fail("should have reverted");
-        //   } catch {
-        // pass
+    function testFuzzBatchOrder(uint8 first, uint8 count) public {
+        uint256 length = bound(count, 1, 6);
+        uint256[] memory ids = new uint256[](length);
+        for (uint256 i; i < length; ++i) {
+            ids[i] = (uint256(first) + i) % 6;
+        }
+        stakinglove.StakeBunch(ids, address(nft));
+        for (uint256 i; i < length; ++i) {
+            _checkCustody(ids[i], address(this), block.timestamp);
+        }
+        vm.warp(block.timestamp + 120);
+        stakinglove.UnstakeBunch(ids, address(nft));
+        for (uint256 id; id < 6; ++id) {
+            _checkCustody(id, address(0), 0);
+        }
+    }
+
+    function testNoRewardProgramDoesNotBlockExit() public {
+        stakinglove.stake(0, address(nft));
+        stakinglove.updateCollectionToken(address(nft), address(new MockERC20a()));
+        stakinglove.setDaoValue(10);
+        vm.warp(block.timestamp + 1 days);
+        vm.expectRevert(StakingLove.WrongRewardToken.selector);
+        stakinglove.collectRewards(0, address(nft));
+        stakinglove.unstake(0, address(nft));
+        _checkCustody(0, address(0), 0);
+    }
+
+    function testRejectInvalidRewardSetup() public {
+        MockERC20a token = new MockERC20a();
+        vm.expectRevert(StakingLove.InvalidCollection.selector);
+        stakinglove.updateCollectionToken(address(token), address(token));
+        vm.expectRevert(StakingLove.WrongRewardToken.selector);
+        stakinglove.updateCollectionToken(address(nft), address(nft));
+        vm.expectRevert(StakingLove.WrongRewardToken.selector);
+        stakinglove.updateCollectionToken(address(nft), address(0));
+        vm.expectRevert(StakingLove.InvalidLockDuration.selector);
+        stakinglove.setlifespan(type(uint256).max);
+    }
+
+    function testUnchangedBalanceDoesNotConsumeClaim() public {
+        MockERC20a token = new MockERC20a();
+        stakinglove.updateCollectionToken(address(nft), address(token));
+        stakinglove.setDaoValue(10);
+        stakinglove.stake(0, address(nft));
+        vm.warp(block.timestamp + 1 days);
+        token.transfer(address(stakinglove), 10);
+        vm.mockCall(address(token), abi.encodeCall(IERC20.transfer, (address(this), 10)), abi.encode(true));
+        vm.expectRevert(StakingLove.InvalidTransfer.selector);
+        stakinglove.collectRewards(0, address(nft));
+        assertFalse(stakinglove.collected(address(nft), 0));
+        vm.clearMockedCalls();
+        stakinglove.collectRewards(0, address(nft));
+        assertTrue(stakinglove.collected(address(nft), 0));
+    }
+
+    function testPoolSetupFailureLeavesNoPartialState() public {
+        bytes32 key = _commit();
+        vm.mockCall(
+            address(stakinglove.verifier()),
+            abi.encodeCall(UltraVerifier.verify_noinputs, (_getProof())),
+            abi.encode(false)
+        );
+        vm.expectRevert(NotGoodPerson.selector);
+        _create(_getProof());
+        vm.clearMockedCalls();
+        vm.mockCall(UNISWAP_ROUTER, abi.encodeWithSelector(bytes4(0xf305d719)), abi.encode(0, 0, 0));
+        vm.expectRevert(Coin.InvalidLiquidity.selector);
+        _create(_getProof());
+        vm.clearMockedCalls();
+        assertEq(stakinglove.issuedCoins(address(nft)), address(0));
+        assertEq(stakinglove.collectiontokentype(address(nft)), address(0));
+        assertTrue(stakinglove.getCommitment(address(this), key) != 0);
+        Coin token = _create(_getProof());
+        assertEq(stakinglove.issuedCoins(address(nft)), address(token));
     }
 
     function _getProof() internal pure returns (bytes memory proof) {

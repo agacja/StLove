@@ -2,12 +2,39 @@
 pragma solidity ^0.8.17;
 
 import "forge-std/Test.sol";
+import {MockRouter} from "./mocks/MockRouter.sol";
 
 contract BaseTest is Test {
     address constant UNISWAP_ROUTER = 0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D;
 
     function setUp() public virtual {
-        vm.createSelectFork("mainnet", 17220629);
+        if (vm.envOr("STLOVE_MAINNET_FORK", false)) {
+            vm.createSelectFork("mainnet", 17220629);
+        } else if (vm.envOr("STLOVE_LOCAL_V2", false)) {
+            _installV2();
+        } else {
+            vm.etch(UNISWAP_ROUTER, type(MockRouter).runtimeCode);
+        }
+    }
+
+    function _installV2() private {
+        address factory = 0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f;
+        address weth = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
+        vm.etch(weth, _runtime("v2-periphery/build/WETH9", ""));
+        vm.etch(factory, _runtime("v2-core/build/UniswapV2Factory", abi.encode(address(this))));
+        vm.etch(UNISWAP_ROUTER, _runtime("v2-periphery/build/UniswapV2Router02", abi.encode(factory, weth)));
+    }
+
+    function _runtime(string memory artifact, bytes memory args) private returns (bytes memory) {
+        string memory path = string.concat("fixtures-v2/node_modules/@uniswap/", artifact, ".json");
+        string memory bytecode = vm.parseJsonString(vm.readFile(path), ".bytecode");
+        bytes memory init = bytes.concat(vm.parseBytes(string.concat("0x", bytecode)), args);
+        address fixture;
+        assembly ("memory-safe") {
+            fixture := create(0, add(init, 32), mload(init))
+        }
+        require(fixture.code.length != 0, "Invalid V2 fixture");
+        return fixture.code;
     }
 
     function getWethPairAddress(address coin) internal pure returns (address addy) {

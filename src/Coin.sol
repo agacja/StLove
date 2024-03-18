@@ -1,39 +1,30 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.19;
 
-import "solady/src/tokens/ERC20.sol";
+import {ERC20} from "solady/src/tokens/ERC20.sol";
 import {Ownable} from "solady/src/auth/Ownable.sol";
-import "./interface/IUniswapV2Factory.sol";
-import "./interface/IUniswapV2Router.sol";
-import "./interface/IStakingLove.sol";
-import {console} from "forge-std/Console.sol";
+import {FixedPointMathLib} from "solady/src/utils/FixedPointMathLib.sol";
+import {SafeTransferLib} from "solady/src/utils/SafeTransferLib.sol";
+import {IUniswapV2Router} from "./interface/IUniswapV2Router.sol";
 
 contract Coin is ERC20, Ownable {
     error LiquidityLocked();
     error InvalidInitializationParams();
-
-    uint256 private constant ADD_LIQUIDITY_ETH_SELECTOR = 0xf305d719;
-    uint256 private constant GET_PAIR_SELECTOR = 0xe6a43905;
-    uint256 private constant BALANCE_OF_SELECTOR = 0x70a08231;
-    uint256 private constant TRANSFER_SELECTOR = 0xa9059cbb;
-    uint256 private constant INVALID_INITIALIZATION_PARAMS_SELECTOR = 0x7676b397;
-    uint256 private constant LIQUIDITY_LOCKED_SELECTOR = 0x8f4e75b2;
-    uint256 private constant _TRANSFER_EVENT_SIGNATURE =
-        0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef;
-    uint256 private constant _BALANCE_SLOT_SEED = 0x87a211a2;
+    error InvalidLiquidity();
 
     address private constant UNISWAP_ROUTER = 0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D;
     address private constant UNISWAP_FACTORY = 0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f;
     address private constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
     bytes32 private constant POOL_INITCODE_HASH = 0x96e8ac4277198ff8b6f785478aa9a39f403cb768dd02cbee326c3e7da348845f;
 
-    uint256 immutable TEAM_BPS;
     uint256 public immutable LIQUIDITY_LOCKED_UNTIL;
     address public immutable UNISWAP_PAIR;
     address private immutable stakingLove;
 
-    bytes32 immutable _NAME;
-    bytes32 immutable _SYMBOL;
+    bytes32 private immutable _NAME;
+    bytes32 private immutable _SYMBOL;
+    uint256 private immutable _poolETH;
+    bool private _initialized;
 
     constructor(
         address _stakingLove,
@@ -44,204 +35,98 @@ contract Coin is ERC20, Ownable {
         uint256 _teamBps,
         uint256 liquidityLockPeriodInSeconds
     ) payable {
-        bytes32 _name;
-        bytes32 _symbol;
-        uint256 liquidityLockedUntil;
-        ///@solidity memory-safe-assembly
-        assembly {
-            let nameLen := mload(name_)
-            let symLen := mload(sym)
-            // team bps cannot be greater than 10000
-            let errBuffer := gt(_teamBps, 10000)
-            // if msg.value is 0, then team bps must be 10000
-            errBuffer := or(errBuffer, and(iszero(callvalue()), lt(_teamBps, 10000)))
-            // name must be shorter than 32 bytes but longer than 0 bytes
-            errBuffer := or(errBuffer, or(iszero(nameLen), gt(nameLen, 31)))
-            // symbol must be shorter than 32 bytes but longer than 0 bytes
-            errBuffer := or(errBuffer, or(iszero(symLen), gt(symLen, 31)))
-            // assert error buffer is zero
-            if errBuffer {
-                mstore(0, INVALID_INITIALIZATION_PARAMS_SELECTOR)
-                revert(0x1c, 0x04)
-            }
-            // load the last byte encoding length of each string plus the next 31 bytes
-            _name := mload(add(31, name_))
-            _symbol := mload(add(31, sym))
-            // add timestamp to liquidity lock period
-            liquidityLockedUntil := add(timestamp(), liquidityLockPeriodInSeconds)
-            // if addition overflowed, set to max uint256
-            liquidityLockedUntil :=
-                or(
-                    liquidityLockedUntil,
-                    // LHS will be 0 if no overflow
-                    mul(
-                        lt(liquidityLockedUntil, timestamp()),
-                        // type(uint256).max
-                        not(0)
-                    )
-                )
-        }
+        if (
+            _stakingLove == address(0) || _deployer == address(0) || fullTotalSupply == 0 || _teamBps > 10_000
+                || (_teamBps == 10_000) != (msg.value == 0)
+        ) revert InvalidInitializationParams();
 
-        // assign owner
-        _initializeOwner(_deployer);
-
-        // calculate team and pool tokens
-        uint256 teamTokens;
-        uint256 poolTokens;
-        ///@solidity memory-safe-assembly
-        assembly {
-            teamTokens := div(mul(fullTotalSupply, _teamBps), 10000)
-            poolTokens := sub(fullTotalSupply, teamTokens)
-        }
-
-        // mint team tokens to deployer``
-        _mint(_deployer, teamTokens);
-        // declare pair temp variable
-        uint256 poolCreate2Hash;
-        ///@solidity memory-safe-assembly
-        assembly {
-            // sort token addresses before hashing
-            let isFirst := lt(address(), WETH)
-            // store second first, 20 bytes into 1st word, so it comes directly after first
-            mstore(0x14, or(mul(iszero(isFirst), address()), mul(isFirst, WETH)))
-            mstore(0, or(mul(isFirst, address()), mul(iszero(isFirst), WETH)))
-            // encoding is packed so start at byte 12 and hash 40 bytes total
-            let salt := keccak256(0xc, 0x28)
-
-            let freeMemPtr := mload(0x40)
-            // store factory address
-            mstore(0, UNISWAP_FACTORY)
-            // prepend create2 byte
-            mstore8(0xb, 0xff)
-            // store hash of token address and weth address
-            mstore(0x20, salt)
-            // store init code hash
-            mstore(0x40, POOL_INITCODE_HASH)
-            // derive create2 hash
-            poolCreate2Hash := keccak256(0xb, 0x55)
-            // restore free memory pointer
-            mstore(0x40, freeMemPtr)
-        }
-
-        // pool if poolTokens > 0
-        if (poolTokens > 0) {
-            // mint tokens for pool to this contract
-            _mint(address(this), poolTokens);
-            // approve uniswap router to spend pool tokens
-            _approve(address(this), UNISWAP_ROUTER, poolTokens);
-        }
-
-        // assign immutables
+        _NAME = _pack(name_);
+        _SYMBOL = _pack(sym);
         stakingLove = _stakingLove;
-        _NAME = _name;
-        _SYMBOL = _symbol;
-        TEAM_BPS = _teamBps;
-        LIQUIDITY_LOCKED_UNTIL = liquidityLockedUntil;
-        UNISWAP_PAIR = address(uint160(poolCreate2Hash));
+        _initializeOwner(_deployer);
+        _poolETH = msg.value;
+        UNISWAP_PAIR = _wethPair();
+        LIQUIDITY_LOCKED_UNTIL = liquidityLockPeriodInSeconds > type(uint256).max - block.timestamp
+            ? type(uint256).max
+            : block.timestamp + liquidityLockPeriodInSeconds;
+
+        uint256 teamTokens = FixedPointMathLib.fullMulDiv(fullTotalSupply, _teamBps, 10_000);
+        uint256 poolTokens = fullTotalSupply - teamTokens;
+        if (teamTokens != 0) _mint(_deployer, teamTokens);
+        if (poolTokens != 0) _mint(address(this), poolTokens);
+    }
+
+    function _pack(string memory value) private pure returns (bytes32 packed) {
+        uint256 length = bytes(value).length;
+        if (length == 0 || length > 31) revert InvalidInitializationParams();
+        assembly ("memory-safe") {
+            let padding := mul(sub(31, length), 8)
+            packed := shl(padding, shr(padding, mload(add(value, 31))))
+        }
+    }
+
+    function _unpack(bytes32 packed) private pure returns (string memory value) {
+        value = new string(uint8(packed[0]));
+        assembly ("memory-safe") {
+            mstore(add(value, 32), shl(8, packed))
+        }
     }
 
     function name() public view override returns (string memory) {
-        bytes32 name_ = _NAME;
-        ///@solidity memory-safe-assembly
-        assembly {
-            mstore(0, 0x20)
-            mstore(0x3f, name_)
-
-            return(0, 0x60)
-        }
+        return _unpack(_NAME);
     }
 
     function symbol() public view override returns (string memory) {
-        bytes32 symbol_ = _SYMBOL;
-        ///@solidity memory-safe-assembly
-        assembly {
-            mstore(0, 0x20)
-            mstore(0x3f, symbol_)
+        return _unpack(_SYMBOL);
+    }
 
-            return(0, 0x60)
+    function _wethPair() private view returns (address pair) {
+        assembly ("memory-safe") {
+            let first := address()
+            let second := WETH
+            if gt(first, second) {
+                first := WETH
+                second := address()
+            }
+            let ptr := mload(0x40)
+            mstore(ptr, shl(96, first))
+            mstore(add(ptr, 20), shl(96, second))
+            let salt := keccak256(ptr, 40)
+            mstore8(ptr, 0xff)
+            mstore(add(ptr, 1), shl(96, UNISWAP_FACTORY))
+            mstore(add(ptr, 21), salt)
+            mstore(add(ptr, 53), POOL_INITCODE_HASH)
+            pair := and(keccak256(ptr, 85), 0xffffffffffffffffffffffffffffffffffffffff)
         }
+    }
+
+    function initializeLiquidity() external onlyOwner {
+        if (_initialized) revert AlreadyInitialized();
+        uint256 tokens = balanceOf(address(this));
+        uint256 eth = _poolETH;
+        if (tokens == 0 || eth == 0) revert InvalidLiquidity();
+        _initialized = true;
+
+        uint256 beforeLP = SafeTransferLib.balanceOf(UNISWAP_PAIR, address(this));
+        _approve(address(this), UNISWAP_ROUTER, tokens);
+        (uint256 usedTokens, uint256 usedETH, uint256 lp) = IUniswapV2Router(UNISWAP_ROUTER).addLiquidityETH{value: eth}(
+            address(this), tokens, tokens, eth, address(this), block.timestamp
+        );
+        _approve(address(this), UNISWAP_ROUTER, 0);
+        if (
+            usedTokens != tokens || usedETH != eth || lp == 0 || balanceOf(address(this)) != 0
+                || SafeTransferLib.balanceOf(UNISWAP_PAIR, address(this)) != beforeLP + lp
+        ) revert InvalidLiquidity();
     }
 
     function withdrawLP() external onlyOwner {
-        // place immutable onto stack
-        uint256 liquidityLockedUntil = LIQUIDITY_LOCKED_UNTIL;
-        address pair = UNISWAP_PAIR;
-        // place owner onto stack
-        address owner = owner();
-        ///@solidity memory-safe-assembly
-        assembly {
-            function checkSuccess(status) {
-                // check if call was successful and bubble up error if not
-                if iszero(status) {
-                    returndatacopy(0, 0, returndatasize())
-                    revert(0, returndatasize())
-                }
-            }
-
-            // assert liquidity is unlocked
-            if gt(liquidityLockedUntil, timestamp()) {
-                mstore(0, LIQUIDITY_LOCKED_SELECTOR)
-                revert(0x1c, 0x04)
-            }
-            // cache free memory ptr
-            let freePtr := mload(0x40)
-
-            // get LP token balance
-            mstore(0, BALANCE_OF_SELECTOR)
-            mstore(0x20, address())
-            checkSuccess(call(gas(), pair, 0, 0x1c, 0x24, 0, 0x20))
-            let tokenBalance := mload(0)
-
-            // transfer tokens to owner
-            mstore(0, TRANSFER_SELECTOR)
-            mstore(0x20, owner)
-            mstore(0x40, tokenBalance)
-            checkSuccess(call(gas(), pair, 0, 0x1c, 0x44, 0, 0))
-
-            // restore free memory ptr since block is declared memory-safe I guess
-            mstore(0x40, freePtr)
-        }
+        if (block.timestamp < LIQUIDITY_LOCKED_UNTIL) revert LiquidityLocked();
+        if (!_initialized || SafeTransferLib.safeTransferAll(UNISWAP_PAIR, owner()) == 0) revert InvalidLiquidity();
     }
 
-    // Mint function that can only be called by stakingLove contract
     function mint(address to, uint256 amount) external {
-        require(msg.sender == stakingLove, "Only stakingLove can mint");
-        // Call mintRewards in the stakingLove contract to determine the recipient
-        // address recipient = IStakingLove(stakingLove).mintRewards(to, amount);
-
-        // Mint tokens to the recipient determined by stakingLove
+        if (msg.sender != stakingLove) revert Unauthorized();
+        if (to == address(0)) revert InvalidInitializationParams();
         _mint(to, amount);
-    }
-
-    fallback() external {
-        uint256 selfBalance = balanceOf(address(this));
-        //@solidity memory-safe-assembly
-        assembly {
-            // load free memory pointer
-            let freePtr := mload(0x40)
-            // store selector
-            mstore(freePtr, ADD_LIQUIDITY_ETH_SELECTOR)
-            // store token
-            mstore(add(freePtr, 0x20), address())
-            // store amountTokenDesired
-            mstore(add(freePtr, 0x40), selfBalance)
-            // (don't) store amountTokenMin
-            // mstore(add(freePtr, 0x60), 0)
-            // (don't) store amountEthMin
-            // mstore(add(freePtr, 0x80), 0)
-            // store to
-            mstore(add(freePtr, 0xa0), address())
-            // store deadline
-            mstore(add(freePtr, 0xc0), timestamp())
-            // perform call to pool and forward selfbalance
-            let status := call(gas(), UNISWAP_ROUTER, selfbalance(), add(freePtr, 0x1c), 0xc4, 0, 0)
-            // check if call was successful and bubble up error if not
-            if iszero(status) {
-                returndatacopy(0, 0, returndatasize())
-                revert(0, returndatasize())
-            }
-            // immediately return
-            return(0, 0)
-        }
     }
 }
